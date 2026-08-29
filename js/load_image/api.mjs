@@ -331,21 +331,82 @@ export function pickAndUploadFile(node) {
   });
 }
 
-// Reads clipboard for an image; uploads as pasted_<ts>.png.
-export async function pasteFromClipboard(node) {
-  if (!navigator.clipboard?.read) {
-    throw new Error("Clipboard read not supported in this browser");
+// Pull an image File out of a paste event. This is the path that actually
+// works: Firefox, Safari, and http:// LAN addresses (ComfyUI's usual setup)
+// do not expose navigator.clipboard.read(), but the paste event still carries
+// the bitmap in clipboardData.items / .files. Crop and Inpaint Crop already
+// paste this way.
+export function imageFileFromClipboardData(data) {
+  if (!data) return null;
+  const files = data.files;
+  if (files?.length) {
+    for (const f of files) {
+      if (f?.type?.startsWith("image/")) return f;
+    }
   }
-  const items = await navigator.clipboard.read();
-  for (const item of items) {
-    for (const type of item.types) {
-      if (type.startsWith("image/")) {
-        const blob = await item.getType(type);
-        const ext = type.split("/")[1] || "png";
-        const name = `pasted_${Date.now()}.${ext}`;
-        return uploadImageToInput(node, blob, name);
+  const items = data.items;
+  if (items) {
+    for (const item of items) {
+      if (item?.type?.startsWith("image/")) {
+        const f = item.getAsFile?.();
+        if (f) return f;
       }
     }
   }
-  return null; // no image in clipboard
+  return null;
+}
+
+function uploadPastedBlob(node, blob, mimeType = "") {
+  const mime = mimeType || blob.type || "image/png";
+  let ext = (mime.split("/")[1] || "png").split("+")[0] || "png";
+  if (ext === "jpeg") ext = "jpg";
+  const name = `pasted_${Date.now()}.${ext}`;
+  return uploadImageToInput(node, blob, name);
+}
+
+// Upload a clipboard image as pasted_<ts>.png.
+// Prefer `clipboardData` from a real paste event (Ctrl+V). The async Clipboard
+// API is only a fallback for the Mini node's Paste *button*, which has no event.
+export async function pasteFromClipboard(node, clipboardData = null) {
+  const fromEvent = imageFileFromClipboardData(clipboardData);
+  if (fromEvent) return uploadPastedBlob(node, fromEvent);
+
+  if (navigator.clipboard?.read) {
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        for (const type of item.types) {
+          if (type.startsWith("image/")) {
+            const blob = await item.getType(type);
+            return uploadPastedBlob(node, blob, type);
+          }
+        }
+      }
+      return null; // clipboard readable, but no image on it
+    } catch (err) {
+      const msg = String(err?.message || err);
+      throw new Error(`Could not read the clipboard (${msg}). Click the node and press Ctrl+V.`);
+    }
+  }
+  throw new Error("Click the node and press Ctrl+V to paste. This browser can't read the clipboard from a button.");
+}
+
+// ComfyUI's own paste handler may still spawn a native LoadImage named
+// pasted/... from the same Ctrl+V. Crop/Inpaint sweep those extras; we do
+// the same so a paste onto our node doesn't also drop a stray loader.
+export function sweepComfyAutoPastedLoadImage(idsBefore) {
+  setTimeout(() => {
+    try {
+      for (const n of app.graph?._nodes || []) {
+        if (idsBefore.has(n.id)) continue;
+        if (n.comfyClass !== "LoadImage" && n.type !== "LoadImage") continue;
+        const w = (n.widgets || []).find((x) => x.name === "image");
+        if (typeof w?.value === "string" && w.value.startsWith("pasted/")) {
+          try { app.graph.remove(n); } catch {}
+        }
+      }
+    } catch (e) {
+      console.warn("[PixaromaLoadImage] could not remove auto-pasted LoadImage", e);
+    }
+  }, 50);
 }

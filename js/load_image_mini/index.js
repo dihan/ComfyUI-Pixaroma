@@ -22,7 +22,8 @@ import { applyAdaptiveCanvasOnly, isVueNodes, canvasBackingScale, installZoomRep
 import {
   setSelectedImage, updateNativePreview, previewMatches, pickAndUploadFile,
   pasteFromClipboard, uploadImageToInput, splitFilenameSubfolder,
-  splitTypeAnnotation, schedulePreviewRepair,
+  splitTypeAnnotation, schedulePreviewRepair, imageFileFromClipboardData,
+  sweepComfyAutoPastedLoadImage,
 } from "../load_image/api.mjs";
 import { openImageDropdown, injectCSS as injectLiCSS } from "../load_image/ui.mjs";
 import { previewResize } from "../load_image/resize_modes.mjs";
@@ -837,14 +838,22 @@ app.registerExtension({
 });
 
 // Global Ctrl+V + PageUp/PageDown for the active mini node.
-window.addEventListener("keydown", async (e) => {
+// Paste event (clipboardData), not keydown + clipboard.read() — see load_image/api.mjs.
+window.addEventListener("paste", async (e) => {
   if (!_activeMiniNode) return;
-  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "v") return;
   const tag = (e.target?.tagName || "").toUpperCase();
   if (tag === "INPUT" || tag === "TEXTAREA" || e.target?.isContentEditable) return;
-  e.preventDefault(); e.stopPropagation();
-  try { const saved = await pasteFromClipboard(_activeMiniNode); if (saved) refreshDropdown(_activeMiniNode); }
-  catch (err) { console.error("[Load Image Mini] paste failed", err); }
+  if (!imageFileFromClipboardData(e.clipboardData)) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  const idsBefore = new Set((app.graph?._nodes || []).map((n) => n.id));
+  try {
+    const saved = await pasteFromClipboard(_activeMiniNode, e.clipboardData);
+    if (saved) refreshDropdown(_activeMiniNode);
+  } catch (err) {
+    console.error("[Load Image Mini] paste failed", err);
+  }
+  sweepComfyAutoPastedLoadImage(idsBefore);
 }, true);
 window.addEventListener("keydown", (e) => {
   if (!_activeMiniNode) return;
