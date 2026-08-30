@@ -9,7 +9,7 @@ import {
   injectCSS, buildRoot, hideNativeImageCombo, openImageDropdown,
   renderChips, renderGlobalControls,
 } from "./ui.mjs";
-import { pickAndUploadFile, pasteFromClipboard, uploadImageToInput, setSelectedImage, updateNativePreview, previewMatches, schedulePreviewRepair, splitFilenameSubfolder, splitTypeAnnotation, imageFileFromClipboardData, sweepComfyAutoPastedLoadImage } from "./api.mjs";
+import { pickAndUploadFile, uploadImageToInput, setSelectedImage, updateNativePreview, previewMatches, schedulePreviewRepair, splitFilenameSubfolder, splitTypeAnnotation, findActiveLoadImageNode, installSharedLoadImagePaste, bindNodeImagePaste } from "./api.mjs";
 import { buildModePanel, previewResize } from "./resize_modes.mjs";
 import { applyInlineLabel, applyWHLayout, applyCoverControls } from "./panel_polish.mjs";
 
@@ -431,41 +431,20 @@ function fitPreview(node) {
   });
 }
 
-// Global Ctrl+V handler for the active load-image node.
-// Must listen to the paste *event* (clipboardData), not a keydown that then
-// calls navigator.clipboard.read() — that API is missing in Firefox, Safari,
-// and on http:// LAN addresses, which is how ComfyUI is usually opened.
-window.addEventListener("paste", async (e) => {
-  if (!_activeLoadImageNode) return;
-  const tag = (e.target?.tagName || "").toUpperCase();
-  if (tag === "INPUT" || tag === "TEXTAREA") return;
-  if (e.target?.isContentEditable) return;
-  if (!imageFileFromClipboardData(e.clipboardData)) return;
-  e.preventDefault();
-  e.stopImmediatePropagation();
-  const idsBefore = new Set((app.graph?._nodes || []).map((n) => n.id));
-  try {
-    _activeLoadImageNode._pixLiFitPending = true;
-    const saved = await pasteFromClipboard(_activeLoadImageNode, e.clipboardData);
-    if (saved) refreshDropdown(_activeLoadImageNode);
-  } catch (err) {
-    console.error("[PixaromaLoadImage] paste failed", err);
-    alert("Paste failed: " + err.message);
-  }
-  sweepComfyAutoPastedLoadImage(idsBefore);
-}, true);
+installSharedLoadImagePaste();
 
 // Global PageUp / PageDown for the active load-image node - matches native
 // ComfyUI LoadImage's arrow-key stepping convention.
 window.addEventListener("keydown", (e) => {
-  if (!_activeLoadImageNode) return;
+  const node = findActiveLoadImageNode("PixaromaLoadImage") || _activeLoadImageNode;
+  if (!node) return;
   if (e.key !== "PageUp" && e.key !== "PageDown") return;
   const tag = (e.target?.tagName || "").toUpperCase();
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
   if (e.target?.isContentEditable) return;
   e.preventDefault();
   e.stopPropagation();
-  pickByOffset(_activeLoadImageNode, e.key === "PageUp" ? -1 : +1);
+  pickByOffset(node, e.key === "PageUp" ? -1 : +1);
 }, true);
 
 // State pattern mirrors Resolution Pixaroma (CLAUDE.md Vue Compat #9):
@@ -686,6 +665,8 @@ function setupLoadImageNode(node) {
 
   installCanvasZoomPassthrough(root);
   installNodeAccent(node, root);   // the face follows this node's accent colour
+  bindNodeImagePaste(root, node);
+  node._pixLiOnPasted = (saved) => { if (saved) refreshDropdown(node); };
   const widget = node.addDOMWidget("pixaroma_load_image_ui", "custom", root, {
     // canvasOnly made adaptive below (applyAdaptiveCanvasOnly): true in legacy
     // (hide from Parameters tab, Vue Compat #15), false in Nodes 2.0 (else the

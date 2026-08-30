@@ -331,6 +331,57 @@ export function pickAndUploadFile(node) {
   });
 }
 
+const LOAD_IMAGE_CLASSES = new Set(["PixaromaLoadImage", "PixaromaLoadImageMini"]);
+
+function isLoadImageNode(n, comfyClass = null) {
+  if (!n) return false;
+  const cls = n.comfyClass || n.type;
+  if (comfyClass) return cls === comfyClass;
+  return LOAD_IMAGE_CLASSES.has(cls);
+}
+
+function selectedNodeList(canvas) {
+  const sel = canvas?.selected_nodes;
+  if (!sel) return [];
+  if (Array.isArray(sel)) return sel;
+  if (typeof sel.values === "function") return Array.from(sel.values());
+  if (typeof sel === "object") return Object.values(sel);
+  return [];
+}
+
+// Same selection scan Crop uses. onSelected is not reliable in Nodes 2.0 /
+// Vue, so Ctrl+V was a no-op even with an image on the clipboard.
+export function findActiveLoadImageNode(comfyClass = null) {
+  const match = (n) => isLoadImageNode(n, comfyClass);
+  const c = app?.canvas;
+  if (c) {
+    const hit = selectedNodeList(c).find(match);
+    if (hit) return hit;
+    if (match(c.current_node)) return c.current_node;
+    if (match(c.node_over)) return c.node_over;
+  }
+  for (const n of app?.graph?._nodes || []) {
+    if (match(n) && (n.is_selected || n.flags?.is_selected)) return n;
+  }
+  return null;
+}
+
+function fileFromDataUrl(src) {
+  const m = String(src || "").match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+  if (!m) return null;
+  try {
+    const mime = m[1];
+    const bin = atob(m[2]);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    let ext = (mime.split("/")[1] || "png").split("+")[0];
+    if (ext === "jpeg") ext = "jpg";
+    return new File([arr], `pasted_${Date.now()}.${ext}`, { type: mime });
+  } catch {
+    return null;
+  }
+}
+
 // Pull an image File out of a paste event. This is the path that actually
 // works: Firefox, Safari, and http:// LAN addresses (ComfyUI's usual setup)
 // do not expose navigator.clipboard.read(), but the paste event still carries
@@ -341,18 +392,21 @@ export function imageFileFromClipboardData(data) {
   const files = data.files;
   if (files?.length) {
     for (const f of files) {
-      if (f?.type?.startsWith("image/")) return f;
+      if (f?.type?.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp|webp)$/i.test(f.name || "")) return f;
     }
   }
   const items = data.items;
   if (items) {
     for (const item of items) {
-      if (item?.type?.startsWith("image/")) {
+      if (item?.type?.startsWith("image/") || (item.kind === "file" && item.type === "")) {
         const f = item.getAsFile?.();
-        if (f) return f;
+        if (f && (f.type?.startsWith("image/") || !item.type)) return f;
       }
     }
   }
+  const html = data.getData?.("text/html") || "";
+  const imgSrc = html.match(/<img[^>]+src=["']([^"']+)["']/i)?.[1];
+  if (imgSrc?.startsWith("data:image/")) return fileFromDataUrl(imgSrc);
   return null;
 }
 
@@ -389,6 +443,68 @@ export async function pasteFromClipboard(node, clipboardData = null) {
     }
   }
   throw new Error("Click the node and press Ctrl+V to paste. This browser can't read the clipboard from a button.");
+}
+
+async function applyPastedImage(node, clipboardData) {
+  if (!node) return null;
+  node._pixLiFitPending = true;
+  const saved = await pasteFromClipboard(node, clipboardData);
+  node._pixLiOnPasted?.(saved);
+  return saved;
+}
+
+function shouldIgnorePasteTarget(t) {
+  const tag = (t?.tagName || "").toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || !!t?.isContentEditable;
+}
+
+let _sharedPasteInstalled = false;
+
+// One capture-phase listener for Load Image AND Load Image Mini. Installed
+// from either extension; a second call is a no-op.
+export function installSharedLoadImagePaste() {
+  if (_sharedPasteInstalled) return;
+  _sharedPasteInstalled = true;
+  window.addEventListener("paste", async (e) => {
+    if (shouldIgnorePasteTarget(e.target)) return;
+    if (!imageFileFromClipboardData(e.clipboardData)) return;
+    const node = findActiveLoadImageNode();
+    if (!node) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const idsBefore = new Set((app.graph?._nodes || []).map((n) => n.id));
+    try {
+      await applyPastedImage(node, e.clipboardData);
+    } catch (err) {
+      console.error("[PixaromaLoadImage] paste failed", err);
+    }
+    sweepComfyAutoPastedLoadImage(idsBefore);
+  }, true);
+}
+
+// When the user clicks the node body (Vue often never fires onSelected),
+// Ctrl+V still lands on this widget. Focus the root so the paste event has a
+// target inside the node even if canvas selection is empty.
+export function bindNodeImagePaste(root, node) {
+  if (!root || root._pixLiPasteBound) return;
+  root._pixLiPasteBound = true;
+  root.tabIndex = 0;
+  root.addEventListener("pointerdown", () => {
+    try { root.focus({ preventScroll: true }); } catch { try { root.focus(); } catch {} }
+  });
+  root.addEventListener("paste", async (e) => {
+    if (shouldIgnorePasteTarget(e.target) && e.target !== root) return;
+    if (!imageFileFromClipboardData(e.clipboardData)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const idsBefore = new Set((app.graph?._nodes || []).map((n) => n.id));
+    try {
+      await applyPastedImage(node, e.clipboardData);
+    } catch (err) {
+      console.error("[PixaromaLoadImage] paste failed", err);
+    }
+    sweepComfyAutoPastedLoadImage(idsBefore);
+  });
 }
 
 // ComfyUI's own paste handler may still spawn a native LoadImage named
