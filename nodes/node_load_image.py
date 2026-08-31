@@ -19,7 +19,106 @@ from PIL import Image, ImageOps, ImageSequence
 import folder_paths
 import node_helpers
 
-from ._resize_helpers import _I16_MODES, _resize_frame
+from ._path_guard import is_path_under
+
+
+def list_image_relpaths(kind: str = "input", newest_first: bool = False, limit=None):
+    """Relative image paths under ComfyUI's input/ or output/ folder.
+
+    Paths use forward slashes so folder_paths.get_annotated_filepath and the
+    /view route can split subfolder + filename. Output is newest-first from
+    the output root only (matches Comfy's /internal/files/output) so a
+    refresh after a run lands on the image just written without walking every
+    historical subfolder.
+    """
+    if kind == "output":
+        root = folder_paths.get_output_directory()
+    else:
+        root = folder_paths.get_input_directory()
+    files = []
+    if os.path.isdir(root):
+        if newest_first:
+            entries = []
+            with os.scandir(root) as it:
+                for entry in it:
+                    if entry.is_file() and not entry.name.startswith("."):
+                        entries.append(entry)
+            def _mtime(entry):
+                try:
+                    return entry.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    return 0
+            entries.sort(key=lambda e: -_mtime(e))
+            files = [e.name.replace("\\", "/") for e in entries]
+        else:
+            for walk_root, _dirs, fnames in os.walk(root):
+                rel_root = os.path.relpath(walk_root, root)
+                for fname in fnames:
+                    rel = fname if rel_root == "." else os.path.join(rel_root, fname)
+                    files.append(rel.replace("\\", "/"))
+            files.sort()
+    files = list(folder_paths.filter_files_content_types(files, ["image"]))
+    if limit:
+        files = files[:limit]
+    return files
+
+
+def list_folder_listing(kind: str = "output", subfolder: str = "", limit=400):
+    """Images in one directory plus every subfolder under the kind root.
+
+    Files are scandir of `subfolder` only (newest first) so a large output tree
+    cannot freeze the picker. `folders` walks directories only — no image stats —
+    so the Output sidebar can list every output folder without an All option.
+    """
+    root = (
+        folder_paths.get_output_directory()
+        if kind == "output"
+        else folder_paths.get_input_directory()
+    )
+    root_real = os.path.realpath(root)
+    sub = str(subfolder or "").replace("\\", "/").strip("/")
+    if any(part == ".." for part in sub.split("/")):
+        return [], []
+    target = os.path.realpath(os.path.join(root_real, sub)) if sub else root_real
+    if target != root_real and not is_path_under(target, root_real):
+        return [], []
+
+    folders = []
+    if os.path.isdir(root_real):
+        for walk_root, dirs, _fnames in os.walk(root_real):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            rel = os.path.relpath(walk_root, root_real)
+            if rel != ".":
+                folders.append(rel.replace("\\", "/"))
+            if len(folders) >= 500:
+                break
+        folders.sort(key=str.lower)
+
+    files = []
+    if os.path.isdir(target):
+        entries = []
+        with os.scandir(target) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        entries.append(entry)
+                except OSError:
+                    continue
+        def _mtime(entry):
+            try:
+                return entry.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                return 0
+        entries.sort(key=lambda e: -_mtime(e))
+        for e in entries:
+            rel = f"{sub}/{e.name}" if sub else e.name
+            files.append(rel.replace("\\", "/"))
+    files = list(folder_paths.filter_files_content_types(files, ["image"]))
+    if limit:
+        files = files[:limit]
+    return files, folders
 
 
 DEFAULT_STATE = {
@@ -82,7 +181,8 @@ class PixaromaLoadImage:
         "megapixels, longest side, scale by, fit inside, crop to fill, "
         "match aspect ratio. Snap chips, resample picker, upscale guard. "
         "Outputs: image, mask, width, height, filename, original_width, "
-        "original_height.\n\n"
+        "original_height. Switch the node to Output to pick a file from "
+        "ComfyUI's output folder (refresh after a run to grab the latest).\n\n"
         "Eliminates the need for downstream Get Image Size + Image Scale + "
         "Image Resize chains in most workflows."
     )
@@ -96,18 +196,13 @@ class PixaromaLoadImage:
         # expected behaviour. Paths are reported relative to input/, with
         # forward slashes, matching what folder_paths.get_annotated_filepath
         # expects on the read side.
-        input_dir = folder_paths.get_input_directory()
-        files = []
-        if os.path.isdir(input_dir):
-            for root, _dirs, fnames in os.walk(input_dir):
-                rel_root = os.path.relpath(root, input_dir)
-                for fname in fnames:
-                    rel = fname if rel_root == "." else os.path.join(rel_root, fname)
-                    files.append(rel.replace("\\", "/"))
-        files = folder_paths.filter_files_content_types(files, ["image"])
+        files = list_image_relpaths("input")
+        # Output files are listed live by the frontend via /pixaroma/api/load_image/files
+        # (they change every run). They appear in the combo as "name [output]" so
+        # get_annotated_filepath reads them from output/ rather than input/.
         return {
             "required": {
-                "image": (sorted(files), {"image_upload": True, "tooltip": "The image to load from ComfyUI's input folder. Use the Upload Image button, drag a file onto the node, paste from the clipboard, or pick one from the dropdown."}),
+                "image": (files, {"image_upload": True, "tooltip": "The image to load. Use Input for ComfyUI's input folder, or switch to Output to pick a generated image. Upload, drag, paste, or pick from the dropdown."}),
             },
             "hidden": {
                 "LoadImagePixState": (

@@ -397,6 +397,26 @@ def _read_pixaroma_version():
     return version
 
 
+@PromptServer.instance.routes.get("/pixaroma/api/load_image/files")
+async def pixaroma_load_image_files(request):
+    """List images in one input/ or output/ directory, plus folder names.
+
+    Output files are newest-first and annotated `name [output]`.
+    `?subfolder=` selects a directory under that root (default: root).
+    `folders` lists every output subfolder (dirs only) so the picker can
+    browse without walking every historical image.
+    """
+    from .nodes.node_load_image import list_folder_listing
+    kind = (request.rel_url.query.get("folder") or "input").lower()
+    if kind not in ("input", "output"):
+        return web.json_response({"files": [], "folders": [], "folder": kind}, status=400)
+    sub = request.rel_url.query.get("subfolder") or ""
+    files, folders = list_folder_listing(kind, subfolder=sub, limit=(400 if kind == "output" else None))
+    if kind == "output":
+        files = [f"{name} [output]" for name in files]
+    return web.json_response({"files": files, "folders": folders, "folder": kind, "subfolder": sub})
+
+
 @PromptServer.instance.routes.get("/pixaroma/api/version")
 async def pixaroma_version(request):
     """Return the Pixaroma plugin version for the Version Check node."""

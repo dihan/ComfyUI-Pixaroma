@@ -27,7 +27,7 @@ from ._resize_helpers import _I16_MODES, _resize_frame
 # Reuse Load Image's state parsing verbatim so the resize behaviour is identical
 # (_parse_state merges against its DEFAULT_STATE; _parse_orig_name reads the
 # non-clipspace name the frontend injects for a stable Filename after masking).
-from .node_load_image import _parse_state, _parse_orig_name
+from .node_load_image import _parse_state, _parse_orig_name, list_image_relpaths
 
 
 class PixaromaLoadImageMini:
@@ -36,7 +36,9 @@ class PixaromaLoadImageMini:
         "paste, or pick a file; the same inline resize suite as Load Image "
         "(max megapixels, longest side, scale by, fit inside, crop to fill, "
         "match ratio) lives in the gear settings panel so the node face stays "
-        "minimal. Mask Editor and Copy/Paste (Clipspace) work as usual.\n\n"
+        "minimal. Switch to Output to pick a file from ComfyUI's output folder "
+        "(refresh after a run to grab the latest). Mask Editor and Copy/Paste "
+        "(Clipspace) work as usual.\n\n"
         "Outputs just image and a small image_info bundle. Wire image_info "
         "into Image Info Pixaroma when you need the mask, width, height, or "
         "filename - that keeps this loader small."
@@ -44,20 +46,10 @@ class PixaromaLoadImageMini:
 
     @classmethod
     def INPUT_TYPES(cls):
-        # Walk input/ recursively so subfolders show in the dropdown (same as
-        # Load Image Pixaroma - native LoadImage lists the root only).
-        input_dir = folder_paths.get_input_directory()
-        files = []
-        if os.path.isdir(input_dir):
-            for root, _dirs, fnames in os.walk(input_dir):
-                rel_root = os.path.relpath(root, input_dir)
-                for fname in fnames:
-                    rel = fname if rel_root == "." else os.path.join(rel_root, fname)
-                    files.append(rel.replace("\\", "/"))
-        files = folder_paths.filter_files_content_types(files, ["image"])
+        files = list_image_relpaths("input")
         return {
             "required": {
-                "image": (sorted(files), {"image_upload": True, "tooltip": "The image to load from ComfyUI's input folder. Use the Upload button, the paste button, drag a file onto the node, or pick one from the dropdown."}),
+                "image": (files, {"image_upload": True, "tooltip": "The image to load. Use Input for the input folder, or Output to pick a generated image. Upload, paste, drag, or pick from the dropdown."}),
             },
             "hidden": {
                 "LoadImageMiniState": (

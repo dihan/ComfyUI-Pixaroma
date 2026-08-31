@@ -9,7 +9,7 @@ import {
   injectCSS, buildRoot, hideNativeImageCombo, openImageDropdown,
   renderChips, renderGlobalControls,
 } from "./ui.mjs";
-import { pickAndUploadFile, uploadImageToInput, setSelectedImage, updateNativePreview, previewMatches, schedulePreviewRepair, splitFilenameSubfolder, splitTypeAnnotation, findActiveLoadImageNode, installSharedLoadImagePaste, bindNodeImagePaste } from "./api.mjs";
+import { pickAndUploadFile, uploadImageToInput, setSelectedImage, updateNativePreview, previewMatches, schedulePreviewRepair, splitFilenameSubfolder, splitTypeAnnotation, findActiveLoadImageNode, installSharedLoadImagePaste, bindNodeImagePaste, displayImageName, valuesInFolder, valuesInOutputSubfolder, bindFolderToggle, restoreNodeFolder, markFolderInput, currentFolder, syncFolderToggleFromWidget } from "./api.mjs";
 import { buildModePanel, previewResize } from "./resize_modes.mjs";
 import { applyInlineLabel, applyWHLayout, applyCoverControls } from "./panel_polish.mjs";
 
@@ -22,11 +22,15 @@ function refreshDropdown(node) {
   const ddName = root.querySelector('[data-role="dropdown"] .name');
   const counter = root.querySelector('[data-role="counter"]');
   const value = w?.value || "";
-  if (ddName) ddName.textContent = value ? value : "— no image —";
+  if (ddName) ddName.textContent = value ? displayImageName(value) : "— no image —";
+  const folder = currentFolder(node, readState);
+  const all = w?.options?.values || [];
+  const values = folder === "output"
+    ? valuesInOutputSubfolder(all, node._pixLiOutputSubfolder || "")
+    : valuesInFolder(all, "input");
   // Counter "3 / 247" tells the user where they are when arrow-stepping.
   // Hidden when no images are uploaded yet.
   if (counter) {
-    const values = w?.options?.values || [];
     if (value && values.length > 1) {
       const idx = values.indexOf(value);
       counter.textContent = idx >= 0 ? `${idx + 1} / ${values.length}` : "";
@@ -35,7 +39,6 @@ function refreshDropdown(node) {
     }
   }
   // Disable arrow buttons when there's nothing to step through.
-  const values = w?.options?.values || [];
   const prev = root.querySelector('[data-role="prev"]');
   const next = root.querySelector('[data-role="next"]');
   const disabled = values.length < 2;
@@ -48,7 +51,11 @@ function refreshDropdown(node) {
 function pickByOffset(node, offset) {
   const w = node._pixLiImageWidget;
   if (!w) return;
-  const values = w.options?.values || [];
+  const folder = currentFolder(node, readState);
+  const all = w.options?.values || [];
+  const values = folder === "output"
+    ? valuesInOutputSubfolder(all, node._pixLiOutputSubfolder || "")
+    : valuesInFolder(all, "input");
   if (values.length === 0) return;
   const cur = values.indexOf(w.value);
   // If nothing currently selected, "next" → first, "prev" → last.
@@ -469,6 +476,7 @@ export const DEFAULT_STATE = {
   snap: 0,
   resample: "auto",
   allow_upscale: true,
+  folder: "input",
 };
 
 export function readState(node) {
@@ -666,7 +674,14 @@ function setupLoadImageNode(node) {
   installCanvasZoomPassthrough(root);
   installNodeAccent(node, root);   // the face follows this node's accent colour
   bindNodeImagePaste(root, node);
-  node._pixLiOnPasted = (saved) => { if (saved) refreshDropdown(node); };
+  node._pixLiOnPasted = (saved) => {
+    if (saved) {
+      markFolderInput(node, { readState, writeState });
+      refreshDropdown(node);
+    }
+  };
+  node._pixLiOnFolderChanged = () => refreshDropdown(node);
+  bindFolderToggle(node, { readState, writeState, onChanged: () => refreshDropdown(node) });
   const widget = node.addDOMWidget("pixaroma_load_image_ui", "custom", root, {
     // canvasOnly made adaptive below (applyAdaptiveCanvasOnly): true in legacy
     // (hide from Parameters tab, Vue Compat #15), false in Nodes 2.0 (else the
@@ -809,6 +824,7 @@ function setupLoadImageNode(node) {
       // so it never fires during a workflow load (Vue Compat #18).
       if (!isGraphLoading()) node._pixLiFitPending = true;
       refreshAfterImageReady();
+      syncFolderToggleFromWidget(node, { readState, writeState });
       refreshDropdown(node);
       return ret;
     };
@@ -872,7 +888,11 @@ function setupLoadImageNode(node) {
     e.stopPropagation();
     try {
       const saved = await pickAndUploadFile(node);
-      if (saved) { node._pixLiFitPending = true; refreshDropdown(node); }
+      if (saved) {
+        node._pixLiFitPending = true;
+        markFolderInput(node, { readState, writeState });
+        refreshDropdown(node);
+      }
     } catch (err) {
       console.error("[PixaromaLoadImage] upload failed", err);
       alert("Upload failed: " + err.message);
@@ -901,6 +921,7 @@ function setupLoadImageNode(node) {
     try {
       node._pixLiFitPending = true;
       await uploadImageToInput(node, file);
+      markFolderInput(node, { readState, writeState });
       refreshDropdown(node);
     } catch (err) {
       console.error("[PixaromaLoadImage] drop upload failed", err);
@@ -908,7 +929,8 @@ function setupLoadImageNode(node) {
     }
   });
 
-  // Custom dropdown click → popup.
+  // Custom dropdown click → popup. Do not wait on a folder listing here: a
+  // large output directory used to freeze the click until the fetch finished.
   const dd = root.querySelector('[data-role="dropdown"]');
   dd?.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -938,12 +960,15 @@ function setupLoadImageNode(node) {
   node._pixLiOnFilenameChanged = () => refreshDropdown(node);
 
   // Initial dropdown sync (defer so the native combo's `value` is restored).
-  queueMicrotask(() => refreshDropdown(node));
+  queueMicrotask(() => {
+    restoreNodeFolder(node, { readState, onChanged: () => refreshDropdown(node) });
+  });
 
   // Chip click → update state + re-render.
   root.addEventListener("click", (e) => {
     const chip = e.target.closest(".pix-li-chip");
     if (!chip) return;
+    if (chip.dataset.role?.startsWith("folder")) return;
     e.stopPropagation();
     const mode = chip.dataset.modeId;
     if (!mode) return;
@@ -1075,7 +1100,7 @@ app.registerExtension({
       stripInputs(this);
       // Wait a microtask so widget values are settled.
       queueMicrotask(() => {
-        refreshDropdown(this);
+        restoreNodeFolder(this, { readState, onChanged: () => refreshDropdown(this) });
         // Refresh the defensive cache from the restored widget.value.
         // Saved workflows should also benefit from the cache - it prevents
         // any later Vue tab-switch / configure replay from drifting the
@@ -1168,15 +1193,14 @@ app.graphToPrompt = async function (...args) {
       // the Python FILENAME output stays the original even when the Mask Editor /
       // clipspace swap loads a clipspace copy (issue #51). Submission-time only —
       // node.properties is never touched, so saved workflows aren't dirtied and
-      // orig_name is not persisted.
-      if (node?._pixLiOrigName) {
-        let stateObj;
-        try { stateObj = JSON.parse(stateStr); } catch { stateObj = { ...DEFAULT_STATE }; }
-        stateObj.orig_name = node._pixLiOrigName;
-        entry.inputs[HIDDEN_INPUT_NAME] = JSON.stringify(stateObj);
-      } else {
-        entry.inputs[HIDDEN_INPUT_NAME] = stateStr;
-      }
+      // orig_name is not persisted. Strip `folder` (frontend-only; the image widget
+      // already names input vs output) so toggling Input/Output cannot by itself
+      // invalidate IS_CHANGED.
+      let stateObj;
+      try { stateObj = JSON.parse(stateStr); } catch { stateObj = { ...DEFAULT_STATE }; }
+      delete stateObj.folder;
+      if (node?._pixLiOrigName) stateObj.orig_name = node._pixLiOrigName;
+      entry.inputs[HIDDEN_INPUT_NAME] = JSON.stringify(stateObj);
       const w = node?._pixLiImageWidget;
       const live = entry.inputs.image;
       // Mask Editor / "Copy (Clipspace)" / "Paste (Clipspace)" write the

@@ -38,6 +38,7 @@ export const DEFAULT_STATE = {
   snap: 0,
   resample: "auto",
   allow_upscale: true,
+  folder: "input",
 };
 
 export function readState(node) {
