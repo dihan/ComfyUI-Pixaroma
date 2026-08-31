@@ -1,6 +1,7 @@
 import { app } from "/scripts/app.js";
 import { pixApiUrl, pixAsset } from "../shared/api_url.mjs";
 import { BRAND } from "../shared/index.mjs";
+import { setSelectedImage, splitFilenameSubfolder, splitTypeAnnotation, valuesInFolder, valuesInOutputSubfolder, currentFolder, applyFolderSource } from "./api.mjs";
 
 let _cssInjected = false;
 
@@ -123,6 +124,53 @@ export function injectCSS() {
       margin-left: 6px;
       flex-shrink: 0;
     }
+    .pix-li-folderrow {
+      display: flex;
+      gap: 6px;
+      align-items: stretch;
+    }
+    .pix-li-folderrow .pix-li-chip { flex: 1; padding: 5px 4px; font-size: 10px; }
+    .pix-li-refresh {
+      background: #1d1d1d;
+      border: 1px solid #444;
+      border-radius: 4px;
+      color: var(--pix-acc,#f66744);
+      font-size: 14px;
+      cursor: pointer;
+      width: 30px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      user-select: none;
+    }
+    .pix-li-refresh:hover { border-color: var(--pix-acc,#f66744); }
+    .pix-li-refresh.show { display: flex; }
+    .pix-li-busy {
+      display: none;
+      position: absolute;
+      inset: 0;
+      background: rgba(0,0,0,.5);
+      z-index: 30;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 8px;
+      color: #fff;
+      font-size: 11px;
+      pointer-events: none;
+      border-radius: 4px;
+    }
+    .pix-li-busy.show { display: flex; }
+    .pix-li-busy-spin {
+      width: 22px;
+      height: 22px;
+      border: 2px solid rgba(255,255,255,.25);
+      border-top-color: var(--pix-acc,#f66744);
+      border-radius: 50%;
+      animation: pix-li-spin 0.7s linear infinite;
+    }
+    @keyframes pix-li-spin { to { transform: rotate(360deg); } }
     .pix-li-chips {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
@@ -583,7 +631,7 @@ export function injectCSS() {
     .pix-li-pop-sizetoggle span.on { background:var(--pix-acc,#f66744); color:#fff; }
     .pix-li-pop-sizetoggle span:not(.on):hover { color:#ddd; }
     .pix-li-bsplit { display:flex; max-height:320px; }
-    .pix-li-bfolders { width:104px; flex:none; border-right:1px solid #333; background:#141414; overflow:auto; }
+    .pix-li-bfolders { width:128px; flex:none; border-right:1px solid #333; background:#141414; overflow:auto; }
     .pix-li-bfolder { padding:8px 9px; font-size:10.5px; color:#aaa; cursor:pointer; display:flex;
       justify-content:space-between; gap:4px; align-items:center; }
     .pix-li-bfolder:hover { background:#2a2a2a; }
@@ -640,11 +688,31 @@ export function buildRoot() {
   hint.innerHTML = `or drag here · paste with <kbd>Ctrl+V</kbd>`;
   root.appendChild(hint);
 
+  const folderRow = document.createElement("div");
+  folderRow.className = "pix-li-folderrow";
+  const inChip = document.createElement("div");
+  inChip.className = "pix-li-chip active";
+  inChip.dataset.role = "folder-input";
+  inChip.textContent = "Input";
+  inChip.title = "Load from ComfyUI's input folder";
+  const outChip = document.createElement("div");
+  outChip.className = "pix-li-chip";
+  outChip.dataset.role = "folder-output";
+  outChip.textContent = "Output";
+  outChip.title = "Load from ComfyUI's output folder";
+  const refresh = document.createElement("button");
+  refresh.type = "button";
+  refresh.className = "pix-li-refresh";
+  refresh.dataset.role = "folder-refresh";
+  refresh.title = "Refresh output folder (selects the newest image)";
+  refresh.textContent = "↻";
+  folderRow.append(inChip, outChip, refresh);
+  root.appendChild(folderRow);
+
   // File row: [◀ prev] [ filename dropdown ] [▶ next]. Arrow buttons cycle
-  // through input/ images so users can flip through them visually, matching
-  // native ComfyUI LoadImage. Both the prev/next arrows and PageUp/PageDown
-  // (wired in index.js) route through setSelectedImage so the bottom preview
-  // updates immediately.
+  // through the current folder (Input or Output). Both the prev/next arrows
+  // and PageUp/PageDown (wired in index.js) route through setSelectedImage so
+  // the bottom preview updates immediately.
   const fileRow = document.createElement("div");
   fileRow.className = "pix-li-filerow";
 
@@ -669,6 +737,15 @@ export function buildRoot() {
 
   fileRow.append(prev, dd, next);
   root.appendChild(fileRow);
+
+  const busy = document.createElement("div");
+  busy.className = "pix-li-busy";
+  busy.dataset.role = "busy";
+  busy.hidden = true;
+  busy.innerHTML = '<div class="pix-li-busy-spin"></div><span data-role="busy-label">Loading…</span>';
+  root.appendChild(busy);
+
+  // The input/output size readout is no longer a DOM bar here — it is painted
 
   // The input/output size readout is no longer a DOM bar here — it is painted
   // by onDrawForeground (INPUT → OUTPUT cards in the output-slot dead space).
@@ -709,8 +786,6 @@ export function hideNativeImageCombo(node) {
   return imageWidget;
 }
 
-import { updateNativePreview, setSelectedImage, splitFilenameSubfolder } from "./api.mjs";
-
 // Group combo values by subfolder so the popup renders:
 //   ─ root ─
 //      file1.png
@@ -723,12 +798,17 @@ import { updateNativePreview, setSelectedImage, splitFilenameSubfolder } from ".
 function groupValuesByFolder(values) {
   const map = new Map();
   for (const v of values) {
-    const { subfolder, filename } = splitFilenameSubfolder(v);
+    const { name } = splitTypeAnnotation(v);
+    const { subfolder, filename } = splitFilenameSubfolder(name);
     if (!map.has(subfolder)) map.set(subfolder, []);
     map.get(subfolder).push({ full: v, name: filename });
   }
-  // Sort the file lists alphabetically. Folders: root first, then ABC.
-  for (const list of map.values()) list.sort((a, b) => a.name.localeCompare(b.name));
+  // Sort input files alphabetically. Output files stay newest-first (API order).
+  for (const list of map.values()) {
+    if (list.every((x) => splitTypeAnnotation(x.full).type !== "output")) {
+      list.sort((a, b) => a.name.localeCompare(b.name));
+    }
+  }
   const folders = [...map.keys()].sort((a, b) => {
     if (a === "" && b !== "") return -1;
     if (a !== "" && b === "") return 1;
@@ -741,8 +821,9 @@ function groupValuesByFolder(values) {
 // Relative path → works on whatever host/port ComfyUI runs on. No cache-buster
 // so the browser caches thumbnails across re-opens.
 function thumbURL(full) {
-  const { subfolder, filename } = splitFilenameSubfolder(full);
-  return pixApiUrl(`/view?filename=${encodeURIComponent(filename)}&type=input&subfolder=${encodeURIComponent(subfolder)}`);
+  const { name, type } = splitTypeAnnotation(full);
+  const { subfolder, filename } = splitFilenameSubfolder(name);
+  return pixApiUrl(`/view?filename=${encodeURIComponent(filename)}&type=${encodeURIComponent(type)}&subfolder=${encodeURIComponent(subfolder)}`);
 }
 
 // Read/write the persisted thumbnail size ("Small" | "Large"). Falls back to
@@ -765,15 +846,25 @@ function setThumbSize(v) {
 }
 
 // Open a thumbnail picker popup anchored below the file row.
-//  - Search box filters across ALL folders while it has text.
-//  - Left sidebar (only when subfolders exist) lists All + each folder.
-//  - Right pane shows thumbnail rows; opens to "All" grouped by folder.
+//  - Search box filters the files currently listed.
+//  - Output: left sidebar is root + output subfolders (no All). Opens on root.
+//  - Input: left sidebar (when subfolders exist) lists All + each folder.
 //  - Small/Large thumbnail size toggle, persisted via the ThumbSize setting.
-// Reuses groupValuesByFolder, splitFilenameSubfolder, setSelectedImage.
 export function openImageDropdown(node, anchorEl, onPick) {
   const imageWidget = node._pixLiImageWidget;
   if (!imageWidget) return;
-  const values = imageWidget.options?.values || [];
+  const isOutput = currentFolder(node) === "output";
+  let outputFolders = isOutput ? (node._pixLiOutputFolders || []) : [];
+  // Output always starts on root unless the user already picked a subfolder
+  // this session. Input still uses All.
+  let activeFolder = isOutput ? "" : "__all";
+
+  const currentValues = () => {
+    const all = imageWidget.options?.values || [];
+    if (!isOutput) return valuesInFolder(all, "input");
+    return valuesInOutputSubfolder(all, activeFolder || "");
+  };
+  let values = currentValues();
 
   // Close any existing popup. Call its stored cleanup (not a bare remove) so
   // the prior popup's document-level capture listeners are detached too.
@@ -796,7 +887,9 @@ export function openImageDropdown(node, anchorEl, onPick) {
   });
 
   // ── close handling (defined early so row click handlers can call it) ──
+  let io = null;
   function closePopup() {
+    try { io?.disconnect(); } catch { /* ignore */ }
     popup.remove();
     document.removeEventListener("mousedown", onDocDown, true);
     document.removeEventListener("pointerdown", onDocDown, true);
@@ -808,7 +901,7 @@ export function openImageDropdown(node, anchorEl, onPick) {
   const onKey = (e) => { if (e.key === "Escape") closePopup(); };
   popup._pixClose = closePopup; // so a later open can detach our listeners
 
-  if (values.length === 0) {
+  if (!isOutput && values.length === 0) {
     const empty = document.createElement("div");
     empty.className = "pix-li-pop-empty";
     empty.textContent = "(no images uploaded yet)";
@@ -823,15 +916,18 @@ export function openImageDropdown(node, anchorEl, onPick) {
     return;
   }
 
-  const groups = groupValuesByFolder(values); // [{folder, files:[{full,name}]}], root first
+  let groups = groupValuesByFolder(values); // [{folder, files:[{full,name}]}], root first
   const curVal = imageWidget.value;
-  const hasSubfolders = groups.some((g) => g.folder !== "");
+  // Output always has a folder sidebar (root + other dirs, never All).
+  const hasSubfolders = isOutput || groups.some((g) => g.folder !== "");
 
   // ── state ──
-  let activeFolder = "__all"; // "__all" | "" (root) | "<FolderName>"
   let query = "";
   let thumbSize = getThumbSize();
   let scrollTarget = null;
+  const BATCH = 80;
+  let pendingItems = [];
+  let shown = 0;
 
   // ── search row (filter + size toggle) ──
   const searchRow = document.createElement("div");
@@ -865,6 +961,22 @@ export function openImageDropdown(node, anchorEl, onPick) {
   footer.className = "pix-li-pop-foot";
   popup.appendChild(footer);
 
+  function ensureIO() {
+    try { io?.disconnect(); } catch { /* ignore */ }
+    io = new IntersectionObserver((ents) => {
+      for (const e of ents) {
+        if (!e.isIntersecting) continue;
+        const img = e.target;
+        const src = img.getAttribute("data-src");
+        if (src) {
+          img.src = src;
+          img.removeAttribute("data-src");
+        }
+        io.unobserve(img);
+      }
+    }, { root: pane, rootMargin: "160px" });
+  }
+
   // ── element builders ──
   const makeRow = (entry) => {
     const row = document.createElement("div");
@@ -877,7 +989,8 @@ export function openImageDropdown(node, anchorEl, onPick) {
     const img = document.createElement("img");
     img.loading = "lazy";
     img.onerror = () => { img.style.display = "none"; };
-    img.src = thumbURL(entry.full);
+    img.setAttribute("data-src", thumbURL(entry.full));
+    if (io) io.observe(img);
     th.append(glyph, img);
     const lbl = document.createElement("span");
     lbl.className = "pix-li-imgrow-lbl";
@@ -912,25 +1025,69 @@ export function openImageDropdown(node, anchorEl, onPick) {
     queueMicrotask(() => { try { t.scrollIntoView({ block: "nearest" }); } catch (_e) { /* ignore */ } });
   };
 
+  function appendMore() {
+    const slice = pendingItems.slice(shown, shown + BATCH);
+    shown += slice.length;
+    for (const item of slice) {
+      if (item.kind === "sec") pane.appendChild(makeSec(item.label, item.count));
+      else pane.appendChild(makeRow(item.entry));
+    }
+  }
+
   // ── renderers ──
   const renderSidebar = () => {
     if (!hasSubfolders) return;
     sidebar.replaceChildren();
-    const entries = [["__all", "All", values.length]];
-    for (const g of groups) entries.push([g.folder, folderLabel(g.folder), g.files.length]);
+    const entries = isOutput
+      ? [["", "root", activeFolder === "" ? values.length : null],
+         ...outputFolders.map((f) => [f, f, activeFolder === f ? values.length : null])]
+      : [["__all", "All", values.length],
+         ...groups.map((g) => [g.folder, folderLabel(g.folder), g.files.length])];
     for (const [key, label, count] of entries) {
       const f = document.createElement("div");
       f.className = "pix-li-bfolder"
-        + (key === "__all" ? " all" : "")
+        + (key === "__all" || (isOutput && key === "") ? " all" : "")
         + (key === activeFolder && !query.trim() ? " on" : "");
       const t = document.createElement("span");
       t.textContent = label;
-      const n = document.createElement("span");
-      n.className = "pix-li-bfolder-n";
-      n.textContent = String(count);
-      f.append(t, n);
-      f.addEventListener("click", (e) => {
+      t.title = label;
+      f.append(t);
+      if (count != null) {
+        const n = document.createElement("span");
+        n.className = "pix-li-bfolder-n";
+        n.textContent = String(count);
+        f.appendChild(n);
+      }
+      f.addEventListener("click", async (e) => {
         e.stopPropagation();
+        if (isOutput) {
+          if (key === activeFolder) return;
+          activeFolder = key;
+          query = "";
+          input.value = "";
+          pane.replaceChildren();
+          const loading = document.createElement("div");
+          loading.className = "pix-li-pop-empty";
+          loading.textContent = "Loading…";
+          pane.appendChild(loading);
+          footer.textContent = "Loading…";
+          try {
+            await applyFolderSource(node, "output", {
+              subfolder: key,
+              keepCurrent: true,
+              selectNewest: false,
+              updateSelection: false,
+            });
+            outputFolders = node._pixLiOutputFolders || outputFolders;
+            values = currentValues();
+            groups = groupValuesByFolder(values);
+          } catch (err) {
+            console.warn("[PixaromaLoadImage] output folder list failed", err);
+          }
+          renderSidebar();
+          renderPane();
+          return;
+        }
         activeFolder = key;
         input.value = "";
         query = "";
@@ -944,18 +1101,21 @@ export function openImageDropdown(node, anchorEl, onPick) {
   const renderPane = () => {
     pane.replaceChildren();
     scrollTarget = null;
+    shown = 0;
+    pendingItems = [];
+    ensureIO();
     const q = query.trim().toLowerCase();
 
     if (q) {
-      // Search across ALL folders; show only matches, grouped by folder.
       let matches = 0;
       for (const g of groups) {
         const hit = g.files.filter((f) => f.name.toLowerCase().includes(q));
         if (hit.length === 0) continue;
         matches += hit.length;
-        pane.appendChild(makeSec(folderLabel(g.folder), hit.length));
-        for (const entry of hit) pane.appendChild(makeRow(entry));
+        pendingItems.push({ kind: "sec", label: folderLabel(g.folder), count: hit.length });
+        for (const entry of hit) pendingItems.push({ kind: "row", entry });
       }
+      appendMore();
       if (matches === 0) {
         const none = document.createElement("div");
         none.className = "pix-li-pop-empty";
@@ -966,29 +1126,45 @@ export function openImageDropdown(node, anchorEl, onPick) {
       return;
     }
 
-    if (!hasSubfolders) {
-      // Flat input/ — plain thumbnail list, no sidebar.
-      for (const g of groups) for (const entry of g.files) pane.appendChild(makeRow(entry));
-      footer.textContent = `${values.length} image${values.length === 1 ? "" : "s"}`;
+    if (isOutput || !hasSubfolders) {
+      for (const g of groups) for (const entry of g.files) pendingItems.push({ kind: "row", entry });
+      appendMore();
+      if (values.length === 0) {
+        const none = document.createElement("div");
+        none.className = "pix-li-pop-empty";
+        none.textContent = isOutput
+          ? "(no images in this folder)"
+          : "(no images uploaded yet)";
+        pane.appendChild(none);
+      }
+      footer.textContent = isOutput
+        ? `${values.length} image${values.length === 1 ? "" : "s"} · ${folderLabel(activeFolder)}`
+        : `${values.length} image${values.length === 1 ? "" : "s"}`;
       scrollCurrentIntoView();
       return;
     }
 
     if (activeFolder === "__all") {
-      // All images, grouped by folder with sticky section headers.
       for (const g of groups) {
-        pane.appendChild(makeSec(folderLabel(g.folder), g.files.length));
-        for (const entry of g.files) pane.appendChild(makeRow(entry));
+        pendingItems.push({ kind: "sec", label: folderLabel(g.folder), count: g.files.length });
+        for (const entry of g.files) pendingItems.push({ kind: "row", entry });
       }
+      appendMore();
       footer.textContent = `${values.length} image${values.length === 1 ? "" : "s"} · all`;
     } else {
       const g = groups.find((x) => x.folder === activeFolder);
       const files = g ? g.files : [];
-      for (const entry of files) pane.appendChild(makeRow(entry));
+      for (const entry of files) pendingItems.push({ kind: "row", entry });
+      appendMore();
       footer.textContent = `${files.length} image${files.length === 1 ? "" : "s"} · ${folderLabel(activeFolder)}`;
     }
     scrollCurrentIntoView();
   };
+
+  pane.addEventListener("scroll", () => {
+    if (shown >= pendingItems.length) return;
+    if (pane.scrollTop + pane.clientHeight > pane.scrollHeight - 120) appendMore();
+  });
 
   const applyThumbSize = () => {
     body.classList.toggle("thumb-sm", thumbSize === "Small");
@@ -1024,6 +1200,24 @@ export function openImageDropdown(node, anchorEl, onPick) {
   applyThumbSize();
   renderSidebar();
   renderPane();
+
+  if (isOutput) {
+    applyFolderSource(node, "output", {
+      subfolder: activeFolder || "",
+      keepCurrent: true,
+      selectNewest: false,
+      updateSelection: false,
+    }).then(() => {
+      if (!popup.isConnected) return;
+      outputFolders = node._pixLiOutputFolders || [];
+      values = currentValues();
+      groups = groupValuesByFolder(values);
+      renderSidebar();
+      renderPane();
+    }).catch((err) => {
+      console.warn("[PixaromaLoadImage] output folder list failed", err);
+    });
+  }
 
   document.body.appendChild(popup);
 

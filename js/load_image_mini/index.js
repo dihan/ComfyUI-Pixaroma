@@ -22,7 +22,10 @@ import { applyAdaptiveCanvasOnly, isVueNodes, canvasBackingScale, installZoomRep
 import {
   setSelectedImage, updateNativePreview, previewMatches, pickAndUploadFile,
   pasteFromClipboard, uploadImageToInput, splitFilenameSubfolder,
-  splitTypeAnnotation, schedulePreviewRepair,
+  splitTypeAnnotation, schedulePreviewRepair, findActiveLoadImageNode,
+  installSharedLoadImagePaste, bindNodeImagePaste,
+  displayImageName, valuesInFolder, valuesInOutputSubfolder, bindFolderToggle, restoreNodeFolder,
+  markFolderInput, currentFolder, syncFolderToggleFromWidget,
 } from "../load_image/api.mjs";
 import { openImageDropdown, injectCSS as injectLiCSS } from "../load_image/ui.mjs";
 import { previewResize } from "../load_image/resize_modes.mjs";
@@ -109,6 +112,18 @@ function injectCSS() {
       font-family: ui-monospace, monospace; }
     .pix-lm-dropdown .arrow { color:var(--pix-lm-acc,${BRAND}); font-size:13px; margin-left:6px; line-height:1; }
 
+    .pix-lm-folderrow { display:flex; gap:6px; align-items:stretch; flex:0 0 auto; }
+    .pix-lm-folderchip { flex:1; padding:5px 4px; font-size:10px; text-align:center;
+      background:#1d1d1d; border:1px solid #444; border-radius:4px; color:#ccc;
+      cursor:pointer; user-select:none; }
+    .pix-lm-folderchip:hover { border-color:var(--pix-lm-acc,${BRAND}); color:#ddd; }
+    .pix-lm-folderchip.active { background:var(--pix-lm-acc,${BRAND}); color:#fff; border-color:var(--pix-lm-acc,${BRAND}); }
+    .pix-lm-refresh { background:#1d1d1d; border:1px solid #444; border-radius:4px;
+      color:var(--pix-lm-acc,${BRAND}); font-size:14px; cursor:pointer; width:30px;
+      display:none; align-items:center; justify-content:center; flex-shrink:0; user-select:none; }
+    .pix-lm-refresh:hover { border-color:var(--pix-lm-acc,${BRAND}); }
+    .pix-lm-refresh.show { display:flex; }
+
     /* Nodes 2.0 preview canvas (fills the remaining node height). */
     .pix-lm-preview-canvas { display:block; width:100%; box-sizing:border-box; flex:1 1 0;
       min-height:${LM_PREVIEW_FILL_MIN}px; border-radius:4px; }
@@ -178,6 +193,27 @@ function buildRoot() {
   bar.append(up, paste, gear);
   inner.appendChild(bar);
 
+  const folderRow = document.createElement("div");
+  folderRow.className = "pix-lm-folderrow";
+  const inChip = document.createElement("div");
+  inChip.className = "pix-lm-folderchip active";
+  inChip.dataset.role = "folder-input";
+  inChip.textContent = "Input";
+  inChip.title = "Load from ComfyUI's input folder";
+  const outChip = document.createElement("div");
+  outChip.className = "pix-lm-folderchip";
+  outChip.dataset.role = "folder-output";
+  outChip.textContent = "Output";
+  outChip.title = "Load from ComfyUI's output folder";
+  const refresh = document.createElement("button");
+  refresh.type = "button";
+  refresh.className = "pix-lm-refresh";
+  refresh.dataset.role = "folder-refresh";
+  refresh.title = "Refresh output folder (selects the newest image)";
+  refresh.textContent = "↻";
+  folderRow.append(inChip, outChip, refresh);
+  inner.appendChild(folderRow);
+
   // File row.
   const fileRow = document.createElement("div");
   fileRow.className = "pix-lm-filerow";
@@ -192,6 +228,13 @@ function buildRoot() {
   next.title = "Next image (PageDown)"; next.textContent = "▶";
   fileRow.append(prev, dd, next);
   inner.appendChild(fileRow);
+
+  const busy = document.createElement("div");
+  busy.className = "pix-li-busy";
+  busy.dataset.role = "busy";
+  busy.hidden = true;
+  busy.innerHTML = '<div class="pix-li-busy-spin"></div><span data-role="busy-label">Loading…</span>';
+  inner.appendChild(busy);
 
   return { root, inner, cards };
 }
@@ -370,8 +413,12 @@ function refreshDropdown(node) {
   const ddName = root.querySelector('[data-role="dropdown"] .name');
   const counter = root.querySelector('[data-role="counter"]');
   const value = w?.value || "";
-  if (ddName) ddName.textContent = value ? splitFilenameSubfolder(value).filename : "— no image —";
-  const values = w?.options?.values || [];
+  if (ddName) ddName.textContent = value ? displayImageName(value) : "— no image —";
+  const folder = currentFolder(node, readState);
+  const all = w?.options?.values || [];
+  const values = folder === "output"
+    ? valuesInOutputSubfolder(all, node._pixLiOutputSubfolder || "")
+    : valuesInFolder(all, "input");
   if (counter) {
     if (value && values.length > 1) {
       const idx = values.indexOf(value);
@@ -386,7 +433,11 @@ function refreshDropdown(node) {
 function pickByOffset(node, offset) {
   const w = node._pixLiImageWidget;
   if (!w) return;
-  const values = w.options?.values || [];
+  const folder = currentFolder(node, readState);
+  const all = w.options?.values || [];
+  const values = folder === "output"
+    ? valuesInOutputSubfolder(all, node._pixLiOutputSubfolder || "")
+    : valuesInFolder(all, "input");
   if (values.length === 0) return;
   const cur = values.indexOf(w.value);
   let next;
@@ -558,6 +609,15 @@ function setupNode(node) {
   node._pixLmMeasureHeight = measureContentHeight;
 
   installCanvasZoomPassthrough(root);
+  bindNodeImagePaste(root, node);
+  node._pixLiOnPasted = (saved) => {
+    if (saved) {
+      markFolderInput(node, { readState, writeState });
+      refreshDropdown(node);
+    }
+  };
+  node._pixLiOnFolderChanged = () => refreshDropdown(node);
+  bindFolderToggle(node, { readState, writeState, onChanged: () => refreshDropdown(node) });
   const widget = node.addDOMWidget(MINI_WIDGET, "custom", root, {
     getValue: () => null,
     setValue: () => {},
@@ -620,6 +680,7 @@ function setupNode(node) {
         if (!/clipspace/i.test(imageWidget.value)) node._pixLiOrigName = imageWidget.value;
       }
       refreshAfterImageReady();
+      syncFolderToggleFromWidget(node, { readState, writeState });
       refreshDropdown(node);
       return ret;
     };
@@ -658,13 +719,33 @@ function setupNode(node) {
   // Toolbar: upload / paste / gear.
   root.querySelector('[data-role="upload"]')?.addEventListener("click", async (e) => {
     e.stopPropagation();
-    try { const saved = await pickAndUploadFile(node); if (saved) refreshDropdown(node); }
+    try {
+      const saved = await pickAndUploadFile(node);
+      if (saved) {
+        markFolderInput(node, { readState, writeState });
+        refreshDropdown(node);
+      }
+    }
     catch (err) { console.error("[Load Image Mini] upload failed", err); alert("Upload failed: " + err.message); }
   });
   root.querySelector('[data-role="paste"]')?.addEventListener("click", async (e) => {
     e.stopPropagation();
-    try { const saved = await pasteFromClipboard(node); if (saved) refreshDropdown(node); }
-    catch (err) { console.error("[Load Image Mini] paste failed", err); alert("Paste failed: " + err.message); }
+    try {
+      const saved = await pasteFromClipboard(node);
+      if (saved) {
+        markFolderInput(node, { readState, writeState });
+        refreshDropdown(node);
+      }
+    } catch (err) {
+      // Button clicks have no paste event; Ctrl+V on this node still works.
+      console.warn("[Load Image Mini] clipboard API paste unavailable", err);
+      const btn = e.currentTarget;
+      if (btn) {
+        const prev = btn.title;
+        btn.title = "Press Ctrl+V to paste";
+        setTimeout(() => { if (btn.title === "Press Ctrl+V to paste") btn.title = prev; }, 2500);
+      }
+    }
   });
   root.querySelector('[data-role="gear"]')?.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -680,7 +761,11 @@ function setupNode(node) {
     e.preventDefault(); e.stopPropagation();
     const file = e.dataTransfer?.files?.[0];
     if (!file || !file.type.startsWith("image/")) return;
-    try { await uploadImageToInput(node, file); refreshDropdown(node); }
+    try {
+      await uploadImageToInput(node, file);
+      markFolderInput(node, { readState, writeState });
+      refreshDropdown(node);
+    }
     catch (err) { console.error("[Load Image Mini] drop failed", err); alert("Upload failed: " + err.message); }
   });
 
@@ -698,7 +783,7 @@ function setupNode(node) {
   // Initial paint - deferred past configure() so a restored workflow shows its
   // saved state, not the defaults.
   queueMicrotask(() => {
-    refreshDropdown(node);
+    restoreNodeFolder(node, { readState, onChanged: () => refreshDropdown(node) });
     renderCards(node);
     applyAccent(node);
     // Refresh the preview whenever the loaded <img> is not the file the widget
@@ -788,7 +873,7 @@ app.registerExtension({
       const r = _origConfigure?.apply(this, arguments);
       stripInputs(this);
       queueMicrotask(() => {
-        refreshDropdown(this);
+        restoreNodeFolder(this, { readState, onChanged: () => refreshDropdown(this) });
         const w = this._pixLiImageWidget;
         if (w?.value) {
           this._pixLiSelectedFilename = w.value;
@@ -836,23 +921,16 @@ app.registerExtension({
   },
 });
 
-// Global Ctrl+V + PageUp/PageDown for the active mini node.
-window.addEventListener("keydown", async (e) => {
-  if (!_activeMiniNode) return;
-  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "v") return;
-  const tag = (e.target?.tagName || "").toUpperCase();
-  if (tag === "INPUT" || tag === "TEXTAREA" || e.target?.isContentEditable) return;
-  e.preventDefault(); e.stopPropagation();
-  try { const saved = await pasteFromClipboard(_activeMiniNode); if (saved) refreshDropdown(_activeMiniNode); }
-  catch (err) { console.error("[Load Image Mini] paste failed", err); }
-}, true);
+installSharedLoadImagePaste();
+
 window.addEventListener("keydown", (e) => {
-  if (!_activeMiniNode) return;
+  const node = findActiveLoadImageNode(CLASS) || _activeMiniNode;
+  if (!node) return;
   if (e.key !== "PageUp" && e.key !== "PageDown") return;
   const tag = (e.target?.tagName || "").toUpperCase();
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) return;
   e.preventDefault(); e.stopPropagation();
-  pickByOffset(_activeMiniNode, e.key === "PageUp" ? -1 : +1);
+  pickByOffset(node, e.key === "PageUp" ? -1 : +1);
 }, true);
 
 // ── graphToPrompt: inject state + orig_name + clipspace-safe filename sync ───
@@ -909,6 +987,7 @@ if (!app._pixLmPromptPatched) {
           // invalidate the cache and re-run the loader + everything downstream.
           let obj; try { obj = JSON.parse(stateStr); } catch { obj = { ...DEFAULT_STATE }; }
           delete obj.accent;
+          delete obj.folder;
           if (node?._pixLiOrigName) obj.orig_name = node._pixLiOrigName;
           entry.inputs[HIDDEN_INPUT] = JSON.stringify(obj);
           const w = node?._pixLiImageWidget;
