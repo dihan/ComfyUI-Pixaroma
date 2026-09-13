@@ -224,7 +224,7 @@ function injectCSS() {
       color: #999;
     }
     .pix-res-preview-label .accent { color: var(--pix-acc,#f66744); }
-    /* Snap-step picker — magnet label + 4 small chip buttons (8/16/32/64). */
+    /* Snap-step picker — magnet label + Off/8/16/32/64 chips (same as Sizes). */
     .pix-res-snap-group {
       display: inline-flex;
       align-items: center;
@@ -249,11 +249,19 @@ function injectCSS() {
       border-radius: 3px;
       color: #aaa;
       font-size: 9px;
-      padding: 2px 5px;
+      padding: 2px 4px;
       min-width: 18px;
       cursor: pointer;
       font-family: inherit;
       line-height: 1;
+    }
+    /* Preset-mode footer: snap bar under the size list so Off/8/16/32/64
+       applies to the catalogue sizes, not only Custom Resolution / Ratio. */
+    .pix-res-preset-snap {
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      padding: 0 2px;
     }
     .pix-res-snap-btn:hover { color: #ddd; border-color: #666; }
     .pix-res-snap-btn.active {
@@ -368,17 +376,19 @@ injectCSS();
 //     ├─ borders (1 top + 1 bottom) ........  2
 //     ├─ rows (8 × 28 fixed-height) ....... 224
 //     └─ inter-row borders (7 × 1) .........  7
+//   gap before snap bar ........................... 8
+//   snap bar (Off/8/16/32/64) ..................... 22
 //   DOM widget `margin: 4` (top + bottom) ........... 8
 //                                                  ----
-//   widget content total ......................... 384
+//   widget content total ......................... 414
 //   chrome (titlebar + port row + frame margins) ... 46
 //                                                  ----
-//   NODE_H ....................................... 430
+//   NODE_H ....................................... 460
 //
-// 435 chosen with a 5-px safety margin for sub-pixel rounding, font metric
+// 465 chosen with a 5-px safety margin for sub-pixel rounding, font metric
 // variance across browsers, and the focus-state border swap.
 const NODE_W = 240;
-const NODE_H = 435;
+const NODE_H = 465;
 
 // Python uses `hidden` inputs (no widget, no slot dot). State lives on
 // node.properties[STATE_PROP] which LiteGraph serializes natively in the
@@ -399,10 +409,14 @@ const DEFAULT_STATE = {
   // shows useful sizes the moment the user clicks the chip.
   custom_ratio_w: 4,
   custom_ratio_h: 3,
-  snap: 16, // px step for Custom mode commit + arrow-key nudge (8 / 16 / 32 / 64)
+  // 0 = Off (pass-through); else round W/H to this multiple. Same set as
+  // Sizes Pixaroma. Default 16 matches the common VAE stride; pick 32 for
+  // models that also patchify by 2 after a /16 VAE (e.g. MiniMax H3).
+  snap: 16,
 };
 
-const SNAP_OPTIONS = [8, 16, 32, 64];
+// 0 = Off. Kept in sync with Sizes Pixaroma's SNAP_OPTIONS.
+const SNAP_OPTIONS = [0, 8, 16, 32, 64];
 
 function readState(node) {
   // Primary: node.properties (current architecture).
@@ -503,8 +517,47 @@ function megapixels(w, h) {
   return ((w * h) / 1_000_000).toFixed(2);
 }
 
-function snapTo(n, step) { return Math.round(n / step) * step; }
+// Snap helpers — `step === 0` means Off (Sizes Pixaroma convention). Never use
+// `state.snap || 16`: Off is a real choice and `0 || 16` would silently re-enable.
+function snapTo(n, step) {
+  if (!step) return Math.round(n);
+  return Math.round(n / step) * step;
+}
+function snapStep(state) {
+  const s = state?.snap;
+  return SNAP_OPTIONS.includes(s) ? s : 16;
+}
+function snapPair(w, h, step) {
+  return [snapTo(w, step), snapTo(h, step)];
+}
 function clampDim(n) { return Math.max(256, Math.min(4096, n)); }
+
+/** Build the shared Off/8/16/32/64 snap chip group. `onPick(v)` receives the new step. */
+function makeSnapGroup(state, onPick) {
+  const snapGroup = document.createElement("div");
+  snapGroup.className = "pix-res-snap-group";
+  snapGroup.title = "Round width and height to a multiple of… (Off = leave as-is). Also drives Up/Down arrow nudge in Custom modes.";
+  const snapIcon = document.createElement("span");
+  snapIcon.className = "pix-res-snap-icon";
+  const snapBtns = document.createElement("div");
+  snapBtns.className = "pix-res-snap-btns";
+  const active = snapStep(state);
+  for (const v of SNAP_OPTIONS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pix-res-snap-btn" + (v === active ? " active" : "");
+    btn.textContent = v === 0 ? "Off" : String(v);
+    btn.dataset.v = String(v);
+    btn.title = v === 0 ? "Off — do not round" : `Round to a multiple of ${v}`;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      onPick(v);
+    });
+    snapBtns.appendChild(btn);
+  }
+  snapGroup.append(snapIcon, snapBtns);
+  return snapGroup;
+}
 
 // Return v if it's a finite positive integer, otherwise fallback. Used for
 // `custom_ratio_w` / `custom_ratio_h` reads — a corrupted/malicious workflow
@@ -662,7 +715,11 @@ function renderSizeList(state) {
   wrap.tabIndex = 0;
   if (state.mode !== "preset") return wrap; // Custom mode handled in Task 5
   const sizes = SIZES[state.ratio] || [];
-  // Render 8 rows; pad with .empty rows if the ratio has fewer than 8
+  const step = snapStep(state);
+  // Render 8 rows; pad with .empty rows if the ratio has fewer than 8.
+  // Rows show the SNAPPED size (WYSIWYG, same idea as Sizes Pixaroma) so a
+  // 720×1280 catalogue entry with snap=32 reads as 736×1280 — the value that
+  // actually goes out on the INT ports.
   for (let i = 0; i < 8; i++) {
     const row = document.createElement("div");
     row.className = "pix-res-row";
@@ -672,13 +729,40 @@ function renderSizeList(state) {
       wrap.appendChild(row);
       continue;
     }
-    const [w, h] = sizes[i];
+    const [cw, ch] = sizes[i];
+    const [w, h] = snapPair(cw, ch, step);
     row.textContent = `${w} × ${h}`;
-    row.dataset.w = String(w);
-    row.dataset.h = String(h);
+    // Keep the catalogue (pre-snap) dims in the dataset so changing the snap
+    // step can re-derive from the original entry rather than compounding.
+    row.dataset.w = String(cw);
+    row.dataset.h = String(ch);
     if (state.w === w && state.h === h) row.classList.add("active");
     wrap.appendChild(row);
   }
+  return wrap;
+}
+
+/** Snap bar under the preset size list — same Off/8/16/32/64 control as Custom. */
+function renderPresetSnapBar(node, state) {
+  const wrap = document.createElement("div");
+  wrap.className = "pix-res-preset-snap";
+  wrap.appendChild(makeSnapGroup(state, (v) => {
+    const cur = readState(node);
+    const oldStep = snapStep(cur);
+    const sizes = SIZES[cur.ratio] || [];
+    // Prefer the catalogue entry that produced the current output under the
+    // old step, so flipping 16→32 on a selected 720×1280 snaps from 720, not
+    // from an already-rounded value.
+    let base = sizes.find(([w, h]) => {
+      const [sw, sh] = snapPair(w, h, oldStep);
+      return sw === cur.w && sh === cur.h;
+    });
+    if (!base) base = sizes.find(([w, h]) => w === cur.w && h === cur.h);
+    if (!base) base = [cur.w, cur.h];
+    const [w, h] = snapPair(base[0], base[1], v);
+    writeState(node, { ...cur, snap: v, w, h });
+    renderUI(node);
+  }));
   return wrap;
 }
 
@@ -733,42 +817,15 @@ function renderCustomPanel(node, state) {
   const readout = document.createElement("div");
   readout.className = "pix-res-readout";
 
-  // Snap-step picker: magnet icon + 4 small chip buttons (8/16/32/64).
-  // Click to set; the active value is highlighted in brand orange.
-  const snapGroup = document.createElement("div");
-  snapGroup.className = "pix-res-snap-group";
-  snapGroup.title = "Snap step (also drives Up/Down arrow nudge)";
-  const snapIcon = document.createElement("span");
-  snapIcon.className = "pix-res-snap-icon";
-  const snapBtns = document.createElement("div");
-  snapBtns.className = "pix-res-snap-btns";
-  const snapBtnEls = [];
-  for (const v of SNAP_OPTIONS) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "pix-res-snap-btn" + (v === (state.snap || 16) ? " active" : "");
-    btn.textContent = String(v);
-    btn.dataset.v = String(v);
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      applySnap(v);
-    });
-    snapBtns.appendChild(btn);
-    snapBtnEls.push(btn);
-  }
-  snapGroup.append(snapIcon, snapBtns);
-
-  function applySnap(v) {
-    for (const b of snapBtnEls) {
-      b.classList.toggle("active", parseInt(b.dataset.v, 10) === v);
-    }
+  // Snap-step picker: magnet icon + Off/8/16/32/64 (shared with Sizes Pixaroma).
+  const snapGroup = makeSnapGroup(state, (v) => {
     // Inputs are type="text" now (math support); no native step attr to update.
     // Arrow-key stepping reads the snap value at keypress time, so this just
     // needs to land in state and re-commit so the W/H snap to the new step.
     const cur = readState(node);
     writeState(node, { ...cur, snap: v });
     commit();
-  }
+  });
 
   const ratioMP = document.createElement("span");
 
@@ -814,7 +871,7 @@ function renderCustomPanel(node, state) {
 
   function commit() {
     const cur = readState(node);
-    const step = cur.snap || 16;
+    const step = snapStep(cur);
     const wRaw = safeMathEval(wInput.value);
     const hRaw = safeMathEval(hInput.value);
     // Invalid expression / empty → fall back to the LAST committed value so a
@@ -849,10 +906,10 @@ function renderCustomPanel(node, state) {
   // can do "1024+8" then ArrowUp without losing the math.
   function stepInput(input, dir, multiplier) {
     const cur = readState(node);
-    const step = (cur.snap || 16) * multiplier;
+    const step = (snapStep(cur) || 1) * multiplier;
     const v = safeMathEval(input.value);
     const base = Number.isFinite(v) && v > 0 ? v : (input === wInput ? cur.w : cur.h);
-    const next = clampDim(snapTo(base + dir * step, cur.snap || 16));
+    const next = clampDim(snapTo(base + dir * step, snapStep(cur)));
     input.value = String(next);
     liveUpdate();
   }
@@ -983,35 +1040,15 @@ function renderCustomRatioPanel(node, state) {
   const readout = document.createElement("div");
   readout.className = "pix-res-readout";
 
-  const snapGroup = document.createElement("div");
-  snapGroup.className = "pix-res-snap-group";
-  snapGroup.title = "Snap step (also drives Up/Down arrow nudge)";
-  const snapIcon = document.createElement("span");
-  snapIcon.className = "pix-res-snap-icon";
-  const snapBtns = document.createElement("div");
-  snapBtns.className = "pix-res-snap-btns";
-  const snapBtnEls = [];
-  for (const v of SNAP_OPTIONS) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "pix-res-snap-btn" + (v === (state.snap || 16) ? " active" : "");
-    btn.textContent = String(v);
-    btn.dataset.v = String(v);
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const cur = readState(node);
-      writeState(node, { ...cur, snap: v });
-      for (const b of snapBtnEls) b.classList.toggle("active", parseInt(b.dataset.v, 10) === v);
-      // Re-snap current W and recompute H so visible values reflect new step.
-      const w = safeMathEval(wInput.value);
-      if (Number.isFinite(w) && w > 0) {
-        commitFromW(w);
-      }
-    });
-    snapBtns.appendChild(btn);
-    snapBtnEls.push(btn);
-  }
-  snapGroup.append(snapIcon, snapBtns);
+  const snapGroup = makeSnapGroup(state, (v) => {
+    const cur = readState(node);
+    writeState(node, { ...cur, snap: v });
+    // Re-snap current W and recompute H so visible values reflect new step.
+    const w = safeMathEval(wInput.value);
+    if (Number.isFinite(w) && w > 0) {
+      commitFromW(w);
+    }
+  });
 
   const ratioMP = document.createElement("span");
   readout.append(snapGroup, ratioMP);
@@ -1063,7 +1100,7 @@ function renderCustomRatioPanel(node, state) {
   // Writes both to state and updates the inputs / readout.
   function commitFromW(rawW) {
     const cur = readState(node);
-    const step = cur.snap || 16;
+    const step = snapStep(cur);
     const rW = safePositiveInt(cur.custom_ratio_w, 4);
     const rH = safePositiveInt(cur.custom_ratio_h, 3);
     const w = clampDim(snapTo(rawW, step));
@@ -1077,7 +1114,7 @@ function renderCustomRatioPanel(node, state) {
   // Given a Height value, snap it and derive Width from current ratio.
   function commitFromH(rawH) {
     const cur = readState(node);
-    const step = cur.snap || 16;
+    const step = snapStep(cur);
     const rW = safePositiveInt(cur.custom_ratio_w, 4);
     const rH = safePositiveInt(cur.custom_ratio_h, 3);
     const h = clampDim(snapTo(rawH, step));
@@ -1119,7 +1156,7 @@ function renderCustomRatioPanel(node, state) {
   // ── arrow-key stepping (same pattern as Custom Resolution) ─────
   function stepInput(input, dir, multiplier, isWidth) {
     const cur = readState(node);
-    const step = (cur.snap || 16) * multiplier;
+    const step = (snapStep(cur) || 1) * multiplier;
     const v = safeMathEval(input.value);
     const base = Number.isFinite(v) && v > 0 ? v : (isWidth ? cur.w : cur.h);
     const next = base + dir * step;
@@ -1165,7 +1202,7 @@ function renderCustomRatioPanel(node, state) {
       // Recompute H from current W at the new ratio so the visible image
       // matches what the workflow will receive. Single combined write so
       // the workflow can never observe a half-updated state mid-blur.
-      const step = cur.snap || 16;
+      const step = snapStep(cur);
       const w = clampDim(snapTo(cur.w, step));
       const h = clampDim(snapTo((w * rH) / rW, step));
       wInput.value = String(w);
@@ -1228,6 +1265,7 @@ function renderUI(node) {
     root.appendChild(renderCustomRatioPanel(node, state));
   } else {
     root.appendChild(renderSizeList(state));
+    root.appendChild(renderPresetSnapBar(node, state));
   }
 }
 
@@ -1262,7 +1300,7 @@ function setupResolutionNode(node) {
   // DOM widget gets a constant slot of space — chrome (titlebar + ports +
   // margins) takes the rest. Both callbacks return the same value so the
   // widget exactly fills the area between titlebar and node bottom.
-  const WIDGET_H = NODE_H - 46; // 358 — keep in sync with the chrome estimate in NODE_H comment
+  const WIDGET_H = NODE_H - 46; // 419 — keep in sync with the chrome estimate in NODE_H comment
   installCanvasZoomPassthrough(root);
   installNodeAccent(node, root);   // the face follows this node's accent colour
   const _widget = node.addDOMWidget("resolution_ui", "custom", root, {
@@ -1295,14 +1333,15 @@ function setupResolutionNode(node) {
         // and snaps to the current step so the panel opens with valid dims.
         const rW = safePositiveInt(cur.custom_ratio_w, 4);
         const rH = safePositiveInt(cur.custom_ratio_h, 3);
-        const step = cur.snap || 16;
+        const step = snapStep(cur);
         const w = clampDim(snapTo(cur.w >= 256 ? cur.w : 1024, step));
         const h = clampDim(snapTo((w * rH) / rW, step));
         writeState(node, { ...cur, mode: "custom_ratio", w, h });
       } else {
         const sizes = SIZES[id];
         if (!sizes) return;
-        const [w, h] = DEFAULT_PER_RATIO[id] || sizes[0];
+        const [cw, ch] = DEFAULT_PER_RATIO[id] || sizes[0];
+        const [w, h] = snapPair(cw, ch, snapStep(cur));
         writeState(node, { ...cur, mode: "preset", ratio: id, w, h });
       }
       renderUI(node);
@@ -1310,9 +1349,14 @@ function setupResolutionNode(node) {
     }
     const row = e.target.closest(".pix-res-row");
     if (row && !row.classList.contains("empty") && row.dataset.w) {
-      const w = parseInt(row.dataset.w, 10);
-      const h = parseInt(row.dataset.h, 10);
       const cur = readState(node);
+      // dataset holds the catalogue (pre-snap) dims; apply the current snap
+      // so the INT outputs match what the row label shows.
+      const [w, h] = snapPair(
+        parseInt(row.dataset.w, 10),
+        parseInt(row.dataset.h, 10),
+        snapStep(cur),
+      );
       writeState(node, { ...cur, w, h });
       renderUI(node);
       // Focus the freshly-rendered list so the next ArrowUp/Down keystroke is
@@ -1340,13 +1384,18 @@ function setupResolutionNode(node) {
     if (sizes.length === 0) return;
     e.preventDefault();
     e.stopPropagation();
-    let idx = sizes.findIndex(([w, h]) => w === cur.w && h === cur.h);
+    const step = snapStep(cur);
+    // Match against snapped catalogue dims (what the row labels show).
+    let idx = sizes.findIndex(([cw, ch]) => {
+      const [w, h] = snapPair(cw, ch, step);
+      return w === cur.w && h === cur.h;
+    });
     if (idx < 0) idx = 0;
     if (e.key === "ArrowUp")        idx = Math.max(0, idx - 1);
     else if (e.key === "ArrowDown") idx = Math.min(sizes.length - 1, idx + 1);
     else if (e.key === "Home")      idx = 0;
     else if (e.key === "End")       idx = sizes.length - 1;
-    const [w, h] = sizes[idx];
+    const [w, h] = snapPair(sizes[idx][0], sizes[idx][1], step);
     if (w === cur.w && h === cur.h) return;
     writeState(node, { ...cur, w, h });
     renderUI(node);
@@ -1379,6 +1428,7 @@ function setupResolutionNode(node) {
       root.appendChild(renderCustomRatioPanel(node, state));
     } else {
       root.appendChild(renderSizeList(state));
+      root.appendChild(renderPresetSnapBar(node, state));
     }
   });
 }
